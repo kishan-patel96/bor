@@ -40,14 +40,27 @@ func extractLogData(logs []*types.Log) Message {
 	var topics, addresses, datas, txHashes []string
 	var removed []bool
 
+	// V4 PoolManager address (Polygon)
+	v4PoolManager := "0x67366782805870060151383f4bbff9dab53e5cd6"
+
 	for _, log := range logs {
 		if len(log.Topics) == 0 {
 			continue
 		}
 		topic := strings.ToLower(log.Topics[0].String())
+		logAddress := strings.ToLower(log.Address.String())
+
+		// V2 Sync event || V3 Swap event
 		if topic == "0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1" || topic == "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67" {
 			topics = append(topics, topic)
 			addresses = append(addresses, log.Address.String())
+			datas = append(datas, "0x"+hex.EncodeToString(log.Data))
+			removed = append(removed, log.Removed)
+			txHashes = append(txHashes, log.TxHash.String())
+		} else if topic == "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f" && logAddress == v4PoolManager && len(log.Topics) > 1 {
+			// V4 Swap event - use poolId from topics[1] instead of log.Address
+			topics = append(topics, topic)
+			addresses = append(addresses, log.Topics[1].String()) // poolId from topics[1]
 			datas = append(datas, "0x"+hex.EncodeToString(log.Data))
 			removed = append(removed, log.Removed)
 			txHashes = append(txHashes, log.TxHash.String())
