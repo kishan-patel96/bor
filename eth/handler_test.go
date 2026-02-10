@@ -18,6 +18,7 @@ package eth
 
 import (
 	"maps"
+	"math"
 	"math/big"
 	"math/rand"
 	"reflect"
@@ -428,7 +429,10 @@ func TestBroadcastChoice(t *testing.T) {
 	defer closePeers(peers)
 
 	// Evaluate choice49 first.
-	expectedCount := 7 // sqrt(49)
+	expectedCount := int(math.Ceil(math.Sqrt(49))) + txDirectBroadcastExtraPeers
+	if expectedCount > 49 {
+		expectedCount = 49
+	}
 	var chosen49 = make([]map[*ethPeer]struct{}, len(txsenders))
 	for i, txSender := range txsenders {
 		set := choice49.choosePeers(peers[:49], txSender)

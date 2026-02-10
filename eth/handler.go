@@ -65,6 +65,10 @@ const (
 	// All transactions with a higher size will be announced and need to be fetched
 	// by the peer.
 	txMaxBroadcastSize = 4096
+
+	// txDirectBroadcastExtraPeers increases direct propagation fanout above sqrt(N).
+	// A small additive increase improves first-hop reachability without flooding.
+	txDirectBroadcastExtraPeers = 4
 )
 
 var syncChallengeTimeout = 15 * time.Second // Time allowance for a node to reply to the sync progress challenge
@@ -120,6 +124,7 @@ type handlerConfig struct {
 	EthAPI                  *ethapi.BlockChainAPI  // EthAPI to interact
 	enableBlockTracking     bool                   // Whether to log information collected while tracking block lifecycle
 	txAnnouncementOnly      bool                   // Whether to only announce txs to peers
+	txArrivalWait           time.Duration          // Wait time before fetching announced txs
 	witnessProtocol         bool                   // Whether to enable witness protocol
 	syncWithWitnesses       bool                   // Whether to sync blocks with witnesses
 	syncAndProduceWitnesses bool                   // Whether to sync blocks and produce witnesses simultaneously
@@ -309,7 +314,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	addTxs := func(txs []*types.Transaction) []error {
 		return h.txpool.Add(txs, false)
 	}
-	h.txFetcher = fetcher.NewTxFetcher(h.txpool.Has, addTxs, fetchTx, h.removePeer)
+	h.txFetcher = fetcher.NewTxFetcherWithTxArrivalWait(h.txpool.Has, addTxs, fetchTx, h.removePeer, config.txArrivalWait)
 	h.chainSync = newChainSyncer(h)
 
 	return h, nil
@@ -733,10 +738,21 @@ func (h *handler) BroadcastTransactions(txs types.Transactions) {
 		signer = types.LatestSigner(h.chain.Config())
 		choice = newBroadcastChoice(h.nodeID, h.txBroadcastKey)
 		peers  = h.peers.all()
+
+		priorityPeers = make(map[*ethPeer]struct{}) // Static and trusted peers to prioritize for direct sends
 	)
 
+	for _, peer := range peers {
+		if peer.IsTrusted() || peer.IsStatic() {
+			priorityPeers[peer] = struct{}{}
+		}
+	}
+
 	for _, tx := range txs {
-		var directSet map[*ethPeer]struct{}
+		var (
+			directSet        map[*ethPeer]struct{}
+			directToPriority bool
+		)
 		switch {
 		case tx.Type() == types.BlobTxType:
 			blobTxs++
@@ -750,6 +766,7 @@ func (h *handler) BroadcastTransactions(txs types.Transactions) {
 				// since we're just interested in any value.
 				txSender, _ := types.Sender(signer, tx)
 				directSet = choice.choosePeers(peers, txSender)
+				directToPriority = true
 			}
 		}
 
@@ -760,10 +777,16 @@ func (h *handler) BroadcastTransactions(txs types.Transactions) {
 			if _, ok := directSet[peer]; ok {
 				// Send direct.
 				txset[peer] = append(txset[peer], tx.Hash())
-			} else {
-				// Send announcement.
-				annos[peer] = append(annos[peer], tx.Hash())
+				continue
 			}
+			if directToPriority {
+				if _, ok := priorityPeers[peer]; ok {
+					txset[peer] = append(txset[peer], tx.Hash())
+					continue
+				}
+			}
+			// Send announcement.
+			annos[peer] = append(annos[peer], tx.Hash())
 		}
 	}
 
@@ -1074,7 +1097,10 @@ func (bc *broadcastChoice) choosePeers(peers []*ethPeer, txSender common.Address
 
 	// Take top n.
 	clear(bc.buffer)
-	n := int(math.Ceil(math.Sqrt(float64(len(bc.tmp)))))
+	n := int(math.Ceil(math.Sqrt(float64(len(bc.tmp))))) + txDirectBroadcastExtraPeers
+	if n > len(bc.tmp) {
+		n = len(bc.tmp)
+	}
 	for i := range n {
 		bc.buffer[bc.tmp[i].p] = struct{}{}
 	}
