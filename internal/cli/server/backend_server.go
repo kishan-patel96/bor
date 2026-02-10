@@ -22,12 +22,13 @@ import (
 var backend ethapi.Backend
 
 type Message struct {
-	BlockNumber uint64   `json:"blockNumber,omitempty"`
-	Topics      []string `json:"topics,omitempty"`
-	TxHashes    []string `json:"txHashes,omitempty"`
-	Addresses   []string `json:"addresses,omitempty"`
-	Datas       []string `json:"datas,omitempty"`
-	Removed     []bool   `json:"removed,omitempty"`
+	BlockNumber uint64     `json:"blockNumber,omitempty"`
+	Topics      []string   `json:"topics,omitempty"`
+	AllTopics   [][]string `json:"allTopics,omitempty"`
+	TxHashes    []string   `json:"txHashes,omitempty"`
+	Addresses   []string   `json:"addresses,omitempty"`
+	Datas       []string   `json:"datas,omitempty"`
+	Removed     []bool     `json:"removed,omitempty"`
 }
 
 var upgrader = websocket.Upgrader{
@@ -38,10 +39,13 @@ var upgrader = websocket.Upgrader{
 // extractLogData processes logs and extracts relevant data.
 func extractLogData(logs []*types.Log) Message {
 	var topics, addresses, datas, txHashes []string
+	var allTopics [][]string
 	var removed []bool
 
 	// V4 PoolManager address (Polygon)
 	v4PoolManager := "0x67366782805870060151383f4bbff9dab53e5cd6"
+	// Balancer V2 Vault address (same on all chains)
+	balancerV2Vault := "0xba12222222228d8ba445958a75a0704d566bf2c8"
 
 	for _, log := range logs {
 		if len(log.Topics) == 0 {
@@ -53,6 +57,7 @@ func extractLogData(logs []*types.Log) Message {
 		// V2 Sync event || V3 Swap event
 		if topic == "0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1" || topic == "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67" {
 			topics = append(topics, topic)
+			allTopics = append(allTopics, nil) // Not needed for V2/V3
 			addresses = append(addresses, log.Address.String())
 			datas = append(datas, "0x"+hex.EncodeToString(log.Data))
 			removed = append(removed, log.Removed)
@@ -60,7 +65,25 @@ func extractLogData(logs []*types.Log) Message {
 		} else if topic == "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f" && logAddress == v4PoolManager && len(log.Topics) > 1 {
 			// V4 Swap event - use poolId from topics[1] instead of log.Address
 			topics = append(topics, topic)
+			allTopics = append(allTopics, nil) // Not needed for V4
 			addresses = append(addresses, log.Topics[1].String()) // poolId from topics[1]
+			datas = append(datas, "0x"+hex.EncodeToString(log.Data))
+			removed = append(removed, log.Removed)
+			txHashes = append(txHashes, log.TxHash.String())
+		} else if topic == "0x2170c741c41531aec20e7c107c24eecfdd15e69c9bb0a8dd37b1840b9e0b207b" && logAddress == balancerV2Vault && len(log.Topics) > 1 {
+			// Balancer V2 Swap event - extract pool address from poolId in topics[1]
+			// poolId format: poolAddress (20 bytes) + specialization (2 bytes) + nonce (10 bytes)
+			// topics[1] is bytes32 (0x + 64 hex chars), pool address is first 20 bytes (0x + 40 hex chars)
+			poolId := log.Topics[1].String()
+			poolAddress := poolId[:42] // 0x + 40 hex chars = 20 bytes
+			topics = append(topics, topic)
+			// Balancer V2: include all topics for tokenIn/tokenOut extraction
+			var logTopics []string
+			for _, t := range log.Topics {
+				logTopics = append(logTopics, strings.ToLower(t.String()))
+			}
+			allTopics = append(allTopics, logTopics)
+			addresses = append(addresses, poolAddress)
 			datas = append(datas, "0x"+hex.EncodeToString(log.Data))
 			removed = append(removed, log.Removed)
 			txHashes = append(txHashes, log.TxHash.String())
@@ -69,6 +92,7 @@ func extractLogData(logs []*types.Log) Message {
 
 	return Message{
 		Topics:    topics,
+		AllTopics: allTopics,
 		TxHashes:  txHashes,
 		Addresses: addresses,
 		Datas:     datas,
@@ -121,9 +145,14 @@ func HandleNewBlocks(w http.ResponseWriter, r *http.Request) {
 	defer sub.Unsubscribe()
 
 	for event := range msgs {
-		message := extractLogData(event.Logs)
+		// Extract logs from receipts (ChainEvent no longer carries Logs directly)
+		var logs []*types.Log
+		for _, receipt := range event.Receipts {
+			logs = append(logs, receipt.Logs...)
+		}
+		message := extractLogData(logs)
 		if len(message.Addresses) > 0 {
-			message.BlockNumber = event.Logs[0].BlockNumber
+			message.BlockNumber = event.Header.Number.Uint64()
 			log.Print("Sending a new block message")
 			if err := ws.WriteJSON(message); err != nil {
 				log.Print("Client stopped listening...")
