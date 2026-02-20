@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
@@ -20,6 +21,18 @@ import (
 )
 
 var backend ethapi.Backend
+
+var (
+	uniswapV2SyncTopicHash  = common.HexToHash("0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1")
+	uniswapV3SwapTopicHash  = common.HexToHash("0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67")
+	uniswapV4SwapTopicHash  = common.HexToHash("0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f")
+	balancerV2SwapTopicHash = common.HexToHash("0x2170c741c41531aec20e7c107c24eecfdd15e69c9bb0a8dd37b1840b9e0b207b")
+	balancerV3SwapTopicHash = common.HexToHash("0x0874b2d545cb271cdbda4e093020c452328b24af12382ed62c4d00f5c26709db")
+
+	v4PoolManagerAddress = common.HexToAddress("0x67366782805870060151383f4bbff9dab53e5cd6")
+	balancerV2Vault      = common.HexToAddress("0xba12222222228d8ba445958a75a0704d566bf2c8")
+	balancerV3Vault      = common.HexToAddress("0xba1333333333a1ba1108e8412f11850a5c319ba9")
+)
 
 type Message struct {
 	BlockNumber uint64     `json:"blockNumber,omitempty"`
@@ -32,72 +45,76 @@ type Message struct {
 }
 
 var upgrader = websocket.Upgrader{
-	ReadBufferSize:  1024,
-	WriteBufferSize: 1024,
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
+	CheckOrigin: func(_ *http.Request) bool {
+		return true
+	},
+}
+
+func collectAllTopics(logTopics []common.Hash) []string {
+	allTopics := make([]string, 0, len(logTopics))
+	for _, topic := range logTopics {
+		allTopics = append(allTopics, strings.ToLower(topic.String()))
+	}
+	return allTopics
+}
+
+func appendMessageLog(message *Message, eventLog *types.Log, address string, includeAllTopics bool) {
+	message.Topics = append(message.Topics, strings.ToLower(eventLog.Topics[0].String()))
+	if includeAllTopics {
+		message.AllTopics = append(message.AllTopics, collectAllTopics(eventLog.Topics))
+	} else {
+		message.AllTopics = append(message.AllTopics, nil)
+	}
+	message.Addresses = append(message.Addresses, address)
+	message.Datas = append(message.Datas, "0x"+hex.EncodeToString(eventLog.Data))
+	message.Removed = append(message.Removed, eventLog.Removed)
+	message.TxHashes = append(message.TxHashes, eventLog.TxHash.String())
+}
+
+func appendMatchedSwapLog(message *Message, eventLog *types.Log) {
+	if eventLog == nil || len(eventLog.Topics) == 0 {
+		return
+	}
+
+	switch eventLog.Topics[0] {
+	case uniswapV2SyncTopicHash, uniswapV3SwapTopicHash:
+		appendMessageLog(message, eventLog, eventLog.Address.String(), false)
+	case uniswapV4SwapTopicHash:
+		if eventLog.Address == v4PoolManagerAddress && len(eventLog.Topics) > 1 {
+			appendMessageLog(message, eventLog, eventLog.Topics[1].String(), false)
+		}
+	case balancerV2SwapTopicHash:
+		if eventLog.Address == balancerV2Vault && len(eventLog.Topics) > 1 {
+			poolAddress := common.BytesToAddress(eventLog.Topics[1].Bytes()[:20]).Hex()
+			appendMessageLog(message, eventLog, poolAddress, true)
+		}
+	case balancerV3SwapTopicHash:
+		if eventLog.Address == balancerV3Vault && len(eventLog.Topics) > 1 {
+			poolAddress := common.BytesToAddress(eventLog.Topics[1].Bytes()[12:]).Hex()
+			appendMessageLog(message, eventLog, poolAddress, true)
+		}
+	}
 }
 
 // extractLogData processes logs and extracts relevant data.
 func extractLogData(logs []*types.Log) Message {
-	var topics, addresses, datas, txHashes []string
-	var allTopics [][]string
-	var removed []bool
+	message := Message{}
+	for _, eventLog := range logs {
+		appendMatchedSwapLog(&message, eventLog)
+	}
+	return message
+}
 
-	// V4 PoolManager address (Polygon)
-	v4PoolManager := "0x67366782805870060151383f4bbff9dab53e5cd6"
-	// Balancer V2 Vault address (same on all chains)
-	balancerV2Vault := "0xba12222222228d8ba445958a75a0704d566bf2c8"
-
-	for _, log := range logs {
-		if len(log.Topics) == 0 {
-			continue
-		}
-		topic := strings.ToLower(log.Topics[0].String())
-		logAddress := strings.ToLower(log.Address.String())
-
-		// V2 Sync event || V3 Swap event
-		if topic == "0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1" || topic == "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67" {
-			topics = append(topics, topic)
-			allTopics = append(allTopics, nil) // Not needed for V2/V3
-			addresses = append(addresses, log.Address.String())
-			datas = append(datas, "0x"+hex.EncodeToString(log.Data))
-			removed = append(removed, log.Removed)
-			txHashes = append(txHashes, log.TxHash.String())
-		} else if topic == "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f" && logAddress == v4PoolManager && len(log.Topics) > 1 {
-			// V4 Swap event - use poolId from topics[1] instead of log.Address
-			topics = append(topics, topic)
-			allTopics = append(allTopics, nil) // Not needed for V4
-			addresses = append(addresses, log.Topics[1].String()) // poolId from topics[1]
-			datas = append(datas, "0x"+hex.EncodeToString(log.Data))
-			removed = append(removed, log.Removed)
-			txHashes = append(txHashes, log.TxHash.String())
-		} else if topic == "0x2170c741c41531aec20e7c107c24eecfdd15e69c9bb0a8dd37b1840b9e0b207b" && logAddress == balancerV2Vault && len(log.Topics) > 1 {
-			// Balancer V2 Swap event - extract pool address from poolId in topics[1]
-			// poolId format: poolAddress (20 bytes) + specialization (2 bytes) + nonce (10 bytes)
-			// topics[1] is bytes32 (0x + 64 hex chars), pool address is first 20 bytes (0x + 40 hex chars)
-			poolId := log.Topics[1].String()
-			poolAddress := poolId[:42] // 0x + 40 hex chars = 20 bytes
-			topics = append(topics, topic)
-			// Balancer V2: include all topics for tokenIn/tokenOut extraction
-			var logTopics []string
-			for _, t := range log.Topics {
-				logTopics = append(logTopics, strings.ToLower(t.String()))
-			}
-			allTopics = append(allTopics, logTopics)
-			addresses = append(addresses, poolAddress)
-			datas = append(datas, "0x"+hex.EncodeToString(log.Data))
-			removed = append(removed, log.Removed)
-			txHashes = append(txHashes, log.TxHash.String())
+func extractLogDataFromReceipts(receipts []*types.Receipt) Message {
+	message := Message{}
+	for _, receipt := range receipts {
+		for _, eventLog := range receipt.Logs {
+			appendMatchedSwapLog(&message, eventLog)
 		}
 	}
-
-	return Message{
-		Topics:    topics,
-		AllTopics: allTopics,
-		TxHashes:  txHashes,
-		Addresses: addresses,
-		Datas:     datas,
-		Removed:   removed,
-	}
+	return message
 }
 
 // HandleWebSockets handles WebSocket requests for pending logs.
@@ -112,16 +129,29 @@ func HandleWebSockets(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ws.Close()
 
-	msgs := make(chan []*types.Log)
+	msgs := make(chan []*types.Log, 128)
 	sub := backend.SubscribePendingLogsEvent(msgs)
 	defer sub.Unsubscribe()
 
-	for logs := range msgs {
-		message := extractLogData(logs)
-		if len(message.Addresses) > 0 {
-			log.Print("Sending a message")
+	for {
+		select {
+		case err := <-sub.Err():
+			if err != nil {
+				log.Printf("Pending logs subscription error: %v", err)
+			}
+			return
+		case logs, ok := <-msgs:
+			if !ok {
+				return
+			}
+
+			message := extractLogData(logs)
+			if len(message.Addresses) == 0 {
+				continue
+			}
+
+			_ = ws.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			if err := ws.WriteJSON(message); err != nil {
-				log.Print("Client stopped listening...")
 				return
 			}
 		}
@@ -140,22 +170,33 @@ func HandleNewBlocks(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ws.Close()
 
-	msgs := make(chan core.ChainEvent)
+	msgs := make(chan core.ChainEvent, 256)
 	sub := backend.SubscribeChainEvent(msgs)
 	defer sub.Unsubscribe()
 
-	for event := range msgs {
-		// Extract logs from receipts (ChainEvent no longer carries Logs directly)
-		var logs []*types.Log
-		for _, receipt := range event.Receipts {
-			logs = append(logs, receipt.Logs...)
-		}
-		message := extractLogData(logs)
-		if len(message.Addresses) > 0 {
-			message.BlockNumber = event.Header.Number.Uint64()
-			log.Print("Sending a new block message")
+	for {
+		select {
+		case err := <-sub.Err():
+			if err != nil {
+				log.Printf("Chain event subscription error: %v", err)
+			}
+			return
+		case event, ok := <-msgs:
+			if !ok {
+				return
+			}
+
+			message := extractLogDataFromReceipts(event.Receipts)
+			if len(message.Addresses) == 0 {
+				continue
+			}
+
+			if event.Header != nil {
+				message.BlockNumber = event.Header.Number.Uint64()
+			}
+
+			_ = ws.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			if err := ws.WriteJSON(message); err != nil {
-				log.Print("Client stopped listening...")
 				return
 			}
 		}
