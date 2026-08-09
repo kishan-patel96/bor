@@ -266,6 +266,16 @@ func (b *EthAPIBackend) Pending() (*types.Block, types.Receipts, *state.StateDB)
 	return b.eth.miner.Pending()
 }
 
+// PendingBlockAndReceipts returns one atomic pending block/receipt snapshot
+// without copying the pending StateDB. It is an optional backend capability
+// used by read-only snapshot consumers.
+func (b *EthAPIBackend) PendingBlockAndReceipts() (*types.Block, types.Receipts) {
+	if b.eth.miner == nil {
+		return nil, nil
+	}
+	return b.eth.miner.PendingBlockAndReceipts()
+}
+
 func (b *EthAPIBackend) StateAndHeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*state.StateDB, *types.Header, error) {
 	// Pending state is only known by the miner
 	if number == rpc.PendingBlockNumber {
@@ -387,6 +397,20 @@ func (b *EthAPIBackend) SubscribePendingLogsEvent(ch chan<- []*types.Log) event.
 			return nil
 		})
 	}
+}
+
+// SubscribePendingSnapshotEvent delivers a doorbell after the miner publishes
+// an atomic pending block/receipt replacement. It intentionally remains an
+// optional backend capability so the public ethapi.Backend interface and its
+// consumers do not need to change.
+func (b *EthAPIBackend) SubscribePendingSnapshotEvent(ch chan<- struct{}) event.Subscription {
+	if b.eth.miner != nil {
+		return b.eth.miner.SubscribePendingSnapshot(ch)
+	}
+	return event.NewSubscription(func(quit <-chan struct{}) error {
+		<-quit
+		return nil
+	})
 }
 
 func (b *EthAPIBackend) SubscribeChainEvent(ch chan<- core.ChainEvent) event.Subscription {

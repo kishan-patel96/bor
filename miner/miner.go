@@ -263,6 +263,12 @@ func (miner *Miner) Pending() (*types.Block, types.Receipts, *state.StateDB) {
 	return miner.worker.pending()
 }
 
+// PendingBlockAndReceipts returns one atomic pending block/receipt snapshot
+// without copying the pending StateDB.
+func (miner *Miner) PendingBlockAndReceipts() (*types.Block, types.Receipts) {
+	return miner.worker.pendingBlockAndReceipts()
+}
+
 // PendingBlock returns the currently pending block. The returned block can be
 // nil in case the pending block is not initialized.
 //
@@ -295,6 +301,12 @@ func (miner *Miner) SetGasCeil(ceil uint64) {
 // to the given channel.
 func (miner *Miner) SubscribePendingLogs(ch chan<- []*types.Log) event.Subscription {
 	return miner.worker.pendingLogsFeed.Subscribe(ch)
+}
+
+// SubscribePendingSnapshot starts delivering a doorbell after each atomic
+// replacement of the pending block and its parallel receipts.
+func (miner *Miner) SubscribePendingSnapshot(ch chan<- struct{}) event.Subscription {
+	return miner.worker.pendingSnapshotFeed.Subscribe(ch)
 }
 
 // BuildPayload builds the payload according to the provided parameters.
