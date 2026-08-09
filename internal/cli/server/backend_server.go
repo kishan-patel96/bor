@@ -221,12 +221,13 @@ func startServer(addr string, router *mux.Router) *http.Server {
 }
 
 // handleShutdown gracefully shuts down the server.
-func handleShutdown(srv *http.Server) {
+func handleShutdown(srv *http.Server, stop func()) {
 	done := make(chan os.Signal, 1)
 	signal.Notify(done, os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
 
 	<-done
 	log.Print("Server Stopped")
+	stop()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -240,12 +241,19 @@ func handleShutdown(srv *http.Server) {
 // handleRequests sets up the HTTP server and routes.
 func handleRequests(_backend ethapi.Backend) {
 	backend = _backend
+	ctx, cancel := context.WithCancel(context.Background())
+	publisher := newPendingSnapshotPublisher(_backend)
+	publisher.start(ctx)
 
 	router := mux.NewRouter()
 
 	router.HandleFunc("/ws", HandleWebSockets)
+	router.HandleFunc("/ws/v1", publisher.handleWebSocket)
 	router.HandleFunc("/newblocks", HandleNewBlocks)
 
 	srv := startServer(":10000", router)
-	handleShutdown(srv)
+	handleShutdown(srv, func() {
+		cancel()
+		publisher.wait()
+	})
 }

@@ -409,7 +409,8 @@ type worker struct {
 	prio []common.Address // A list of senders to prioritize
 
 	// Feeds
-	pendingLogsFeed event.Feed
+	pendingLogsFeed     event.Feed
+	pendingSnapshotFeed event.Feed
 
 	// Subscriptions
 	mux          *event.TypeMux
@@ -690,6 +691,18 @@ func (w *worker) pending() (*types.Block, types.Receipts, *state.StateDB) {
 	}
 
 	return w.snapshotBlock, w.snapshotReceipts, w.snapshotState.Copy()
+}
+
+// pendingBlockAndReceipts returns one atomic pending block/receipt snapshot
+// without copying the associated StateDB.
+func (w *worker) pendingBlockAndReceipts() (*types.Block, types.Receipts) {
+	w.snapshotMu.RLock()
+	defer w.snapshotMu.RUnlock()
+
+	if w.snapshotState == nil {
+		return nil, nil
+	}
+	return w.snapshotBlock, w.snapshotReceipts
 }
 
 // pendingBlock returns pending block. The returned block can be nil in case the
@@ -1325,8 +1338,6 @@ func (w *worker) makeEnv(header *types.Header, coinbase common.Address, witness 
 // updateSnapshot updates pending snapshot block, receipts and state.
 func (w *worker) updateSnapshot(env *environment) {
 	w.snapshotMu.Lock()
-	defer w.snapshotMu.Unlock()
-
 	w.snapshotBlock = types.NewBlock(
 		env.header,
 		&types.Body{
@@ -1338,6 +1349,12 @@ func (w *worker) updateSnapshot(env *environment) {
 
 	w.snapshotReceipts = copyReceipts(env.receipts)
 	w.snapshotState = env.state.Copy()
+	w.snapshotMu.Unlock()
+
+	// Notify snapshot consumers only after the block and receipts are visible as
+	// one atomic replacement. Unlike pendingLogsFeed, this doorbell also fires
+	// for zero-log and reverted transactions and while the worker is sealing.
+	w.pendingSnapshotFeed.Send(struct{}{})
 }
 
 func (w *worker) commitTransaction(env *environment, tx *types.Transaction) ([]*types.Log, error) {
